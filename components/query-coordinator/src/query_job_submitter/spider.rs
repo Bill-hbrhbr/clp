@@ -17,7 +17,8 @@ use spider_core::task::TdlContext;
 use spider_core::task::ValueTypeDescriptor;
 use spider_core::types::id::JobId;
 use spider_core::types::id::ResourceGroupId;
-use spider_core::types::io::TaskInput;
+use spider_core::types::io::TaskGraphInput;
+use spider_core::types::io::TaskGraphInputBuilder;
 
 use crate::Error;
 use crate::query_job_submitter::ArchiveMetadata;
@@ -46,7 +47,7 @@ impl QueryJobSubmitter for SpiderClient {
             &output_handle,
             archives_to_search,
         )?;
-        let spider_job_id = self.submit_job(resource_group_id, &graph, inputs).await?;
+        let spider_job_id = self.submit_job(resource_group_id, &graph, &inputs).await?;
 
         tracing::info!(
             query_job_id = % query_job_id,
@@ -63,35 +64,24 @@ impl QueryJobSubmitter for SpiderClient {
     /// Returns an error if:
     ///
     /// * Forwards [`SpiderClient::start_job`]'s return values on failure, except
-    ///   [`ClientError::InvalidJobState`].
+    ///   [`ClientError::InvalidJobState`], which indicates the job has already been started.
     /// * Forwards [`SpiderClient::get_job_state`]'s return values on failure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if Spider returns a terminal state without a corresponding [`QueryJobOutcome`].
     async fn run_query_job_to_completion(
         &self,
         spider_job_id: JobId,
-        initial_poll_backoff: Duration,
-        max_poll_backoff: Duration,
+        poll_interval: Duration,
     ) -> Result<QueryJobOutcome, Error> {
-        const POLL_BACKOFF_FACTOR: u32 = 2;
-
         match self.start_job(spider_job_id).await {
             Ok(_) | Err(ClientError::InvalidJobState(_)) => {}
             Err(error) => return Err(error.into()),
         }
 
-        let mut backoff = initial_poll_backoff.min(max_poll_backoff);
         let terminal_state = loop {
             let state = self.get_job_state(spider_job_id).await?;
             if state.is_terminal() {
                 break state;
             }
-            tokio::time::sleep(backoff).await;
-            backoff = backoff
-                .saturating_mul(POLL_BACKOFF_FACTOR)
-                .min(max_poll_backoff);
+            tokio::time::sleep(poll_interval).await;
         };
 
         Ok(match terminal_state {
@@ -110,20 +100,20 @@ impl QueryJobSubmitter for SpiderClient {
                 };
                 QueryJobOutcome::Failed { error_message }
             }
-            JobState::Cancelled => todo!("query job cancellation is not implemented"),
+            JobState::Cancelled => QueryJobOutcome::Cancelled,
             _ => unreachable!("a terminal Spider state must have a terminal outcome"),
         })
     }
 }
 
-/// Builds independent archive-search tasks and their positionally ordered external inputs.
+/// Builds independent query tasks and their positionally ordered external inputs.
 ///
 /// # Returns
 ///
 /// A tuple on success, containing:
 ///
 /// * The constructed task graph.
-/// * The positionally ordered external inputs.
+/// * The structured form of the task graph's input.
 ///
 /// # Errors
 ///
@@ -132,20 +122,25 @@ impl QueryJobSubmitter for SpiderClient {
 /// * Forwards [`TaskGraph::new`]'s return values on failure.
 /// * Forwards [`ValueTypeDescriptor::struct_from_name`]'s return values on failure.
 /// * Forwards [`TaskGraph::insert_task`]'s return values on failure.
-/// * Forwards [`rmp_serde::to_vec`]'s return values on failure.
+/// * Forwards [`TaskGraphInputBuilder::create_shared_input_payload`]'s return values on failure.
+/// * Forwards [`TaskGraphInputBuilder::append_shared_task_input`]'s return values on failure.
+/// * Forwards [`TaskGraphInputBuilder::append_task_input`]'s return values on failure.
 fn build_query_task_graph(
     query_job_id: QueryJobId,
     clp_s_query_option: &ClpSQueryOption,
     output_handle: &OutputHandle,
     archives_to_search: Vec<(ArchiveMetadata, ExecutionPolicy)>,
-) -> Result<(TaskGraph, Vec<TaskInput>), Error> {
+) -> Result<(TaskGraph, TaskGraphInput), Error> {
     // NOTE: Keep these names and the input order in sync with the TDL package definitions.
     const CLP_TDL_PACKAGE_NAME: &str = "clp";
     const QUERY_TASK_FUNC: &str = "query::clp_s_search";
 
     let mut graph = TaskGraph::new(None, None)?;
 
-    let mut inputs = Vec::new();
+    let mut inputs = TaskGraphInputBuilder::new();
+    let query_job_id_input = inputs.create_shared_input_payload(&query_job_id)?;
+    let query_option_input = inputs.create_shared_input_payload(clp_s_query_option)?;
+    let output_handle_input = inputs.create_shared_input_payload(output_handle)?;
     for (archive, execution_policy) in archives_to_search {
         graph.insert_task(TaskDescriptor {
             tdl_context: TdlContext {
@@ -167,16 +162,12 @@ fn build_query_task_graph(
             outputs: vec![],
             input_sources: None,
         })?;
-        inputs.push(TaskInput::ValuePayload(rmp_serde::to_vec(&query_job_id)?));
-        inputs.push(TaskInput::ValuePayload(rmp_serde::to_vec(
-            clp_s_query_option,
-        )?));
-        inputs.push(TaskInput::ValuePayload(rmp_serde::to_vec(
-            &archive.dataset,
-        )?));
-        inputs.push(TaskInput::ValuePayload(rmp_serde::to_vec(&archive.id)?));
-        inputs.push(TaskInput::ValuePayload(rmp_serde::to_vec(output_handle)?));
+        inputs.append_shared_task_input(query_job_id_input)?;
+        inputs.append_shared_task_input(query_option_input)?;
+        inputs.append_task_input(&archive.dataset)?;
+        inputs.append_task_input(&archive.id)?;
+        inputs.append_shared_task_input(output_handle_input)?;
     }
 
-    Ok((graph, inputs))
+    Ok((graph, inputs.build()))
 }
